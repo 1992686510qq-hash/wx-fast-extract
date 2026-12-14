@@ -24,13 +24,24 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install zstandard & run E2E test
+      - name: Locate DLLs and run E2E test
         shell: pwsh
         run: |
           python -m pip install --quiet zstandard
           $pyDir = Split-Path (python -c "import sys; print(sys.executable)")
-          $env:WX_SQLITE3_DLL = Join-Path $pyDir "DLLs\sqlite3.dll"
-          $env:WX_ZSTD_DLL = "C:\Program Files\Git\mingw64\bin\libzstd.dll"
+          $sqliteDll = Join-Path $pyDir "DLLs\sqlite3.dll"
+          $zstdDll = python -c "import ctypes; k=ctypes.windll.kernel32; k.LoadLibraryW.restype=ctypes.c_void_p; k.GetModuleFileNameW.argtypes=[ctypes.c_void_p,ctypes.c_wchar_p,ctypes.c_uint32]; h=k.LoadLibraryW('libzstd.dll'); buf=ctypes.create_unicode_buffer(512); n=k.GetModuleFileNameW(h,buf,512) if h else 0; print(buf.value if n else '')"
+          if (-not $zstdDll -or -not (Test-Path $zstdDll)) {
+            $zstdDll = (Get-ChildItem -Path "C:\Program Files\Git","C:\msys64","C:\vcpkg" -Filter "libzstd.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          Write-Host "SQLITE_DLL=$sqliteDll"
+          Write-Host "ZSTD_DLL=$zstdDll"
+          if (-not (Test-Path $sqliteDll)) { throw "Missing sqlite3.dll" }
+          if (-not $zstdDll -or -not (Test-Path $zstdDll)) { throw "Missing libzstd.dll" }
+          "SQLITE_DLL=$sqliteDll" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZSTD_DLL=$zstdDll" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $env:WX_SQLITE3_DLL = $sqliteDll
+          $env:WX_ZSTD_DLL = $zstdDll
           python tests/e2e_test.py windows/wx_core.exe
 
       - name: Package self-contained Windows x64 zip
@@ -38,9 +49,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist_win | Out-Null
           Copy-Item windows/wx_core.exe dist_win/wx_core.exe
-          $pyDir = Split-Path (python -c "import sys; print(sys.executable)")
-          Copy-Item (Join-Path $pyDir "DLLs\sqlite3.dll") dist_win/sqlite3.dll
-          Copy-Item "C:\Program Files\Git\mingw64\bin\libzstd.dll" dist_win/libzstd.dll
+          Copy-Item $env:SQLITE_DLL dist_win/sqlite3.dll
+          Copy-Item $env:ZSTD_DLL dist_win/libzstd.dll
           Copy-Item README.md dist_win/README.md
           Copy-Item LICENSE dist_win/LICENSE
           Compress-Archive -Path dist_win\* -DestinationPath wx-fast-extract-windows-x64.zip -Force
@@ -51,7 +61,7 @@ jobs:
           path: wx-fast-extract-windows-x64.zip
 
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -71,10 +81,15 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Python and run E2E test on macOS
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
       - name: Run E2E test on macOS
         run: |
-          python3 -m pip install --break-system-packages --quiet zstandard
-          python3 tests/e2e_test.py macos/wx_core
+          python -m pip install --quiet zstandard
+          python tests/e2e_test.py macos/wx_core
 
       - name: Package self-contained macOS arm64 tar.gz
         run: |
