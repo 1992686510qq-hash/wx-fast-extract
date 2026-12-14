@@ -1,0 +1,110 @@
+name: Build and Release (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Windows x64 binary
+        shell: cmd
+        run: windows\build.cmd
+
+      - name: Setup Python and zstandard for E2E test
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install zstandard & run E2E test
+        shell: pwsh
+        run: |
+          python -m pip install --quiet zstandard
+          $pyDir = Split-Path (python -c "import sys; print(sys.executable)")
+          $env:WX_SQLITE3_DLL = Join-Path $pyDir "DLLs\sqlite3.dll"
+          $env:WX_ZSTD_DLL = "C:\Program Files\Git\mingw64\bin\libzstd.dll"
+          python tests/e2e_test.py windows/wx_core.exe
+
+      - name: Package self-contained Windows x64 zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist_win | Out-Null
+          Copy-Item windows/wx_core.exe dist_win/wx_core.exe
+          $pyDir = Split-Path (python -c "import sys; print(sys.executable)")
+          Copy-Item (Join-Path $pyDir "DLLs\sqlite3.dll") dist_win/sqlite3.dll
+          Copy-Item "C:\Program Files\Git\mingw64\bin\libzstd.dll" dist_win/libzstd.dll
+          Copy-Item README.md dist_win/README.md
+          Copy-Item LICENSE dist_win/LICENSE
+          Compress-Archive -Path dist_win\* -DestinationPath wx-fast-extract-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: wx-fast-extract-windows-x64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zstd via Homebrew
+        run: brew install zstd
+
+      - name: Build macOS Apple Silicon binary (static libzstd)
+        run: |
+          chmod +x macos/build.sh
+          ./macos/build.sh
+          otool -L macos/wx_core
+
+      - name: Verify zero Homebrew dynamic deps
+        run: |
+          if otool -L macos/wx_core | grep -q "homebrew\|/usr/local"; then
+            echo "Unexpected non-system dynamic library dependency!"
+            exit 1
+          fi
+
+      - name: Run E2E test on macOS
+        run: |
+          python3 -m pip install --break-system-packages --quiet zstandard
+          python3 tests/e2e_test.py macos/wx_core
+
+      - name: Package self-contained macOS arm64 tar.gz
+        run: |
+          mkdir -p dist_mac
+          cp macos/wx_core dist_mac/wx_core
+          chmod +x dist_mac/wx_core
+          cp README.md LICENSE dist_mac/
+          tar -czf wx-fast-extract-macos-arm64.tar.gz -C dist_mac .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: wx-fast-extract-macos-arm64.tar.gz
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            artifacts/dist-windows/wx-fast-extract-windows-x64.zip \
+            artifacts/dist-macos/wx-fast-extract-macos-arm64.tar.gz \
+            --title "wx-fast-extract $TAG (Windows x64 + macOS Apple Silicon)" \
+            --notes "Prebuilt zero-dependency binaries for **Windows x64** and **macOS Apple Silicon (arm64)**, verified with automated SQLite + Zstd + MD5 + Transfer + Privacy Redaction E2E tests on both platforms."

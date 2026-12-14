@@ -38,8 +38,8 @@ static str fmt_ts(i64 ts) { i64 t=ts+28800, z=t/86400+719468, r=(t%86400+86400)%
   i64 mp=(5*dy+2)/153, m=mp+(mp<10?3:-9); char b[24]; snprintf(b,24,"%04lld-%02lld-%02lld %02lld:%02lld:%02lld",
     y+e*400+(m<=2), m, dy-(153*mp+2)/5+1, r/3600, r/60%60, r%60); return b; }
 static auto db_guard(const fs::path& root, fs::path* snap=0) { U cnt=0; u64 h1=0,h2=0; using DI=fs::directory_iterator;
-  auto ok=[](const fs::path& p){return fs::exists(p/"contact/contact.db")&&fs::exists(p/"message/message_0.db")&&
-    fs::exists(p/"message/message_1.db");}; auto scan=[&](const fs::path& p){ for(auto& s:DI(p)) if(s.is_directory())
+  auto ok=[](const fs::path& p){return fs::exists(p/"contact/contact.db")&&fs::exists(p/"message/message_0.db");};
+  auto scan=[&](const fs::path& p){ for(auto& s:DI(p)) if(s.is_directory())
     for(auto& f:DI(s)) if(f.is_regular_file()&&f.path().extension()==L".db"){u64 x=hash<wstring>{}(f.path().wstring())^
       ((u64)f.last_write_time().time_since_epoch().count()*1315423911ULL)^((u64)f.file_size()*2654435761ULL);
       ++cnt; h1^=x; h2+=x; } }; if (ok(root)) { if (snap) *snap = root; scan(root); return tuple(cnt, h1, h2); }
@@ -111,11 +111,13 @@ int wmain(int ac, wchar_t** av) { SetConsoleOutputCP(CP_UTF8); auto t0 = chrono:
   if (root.empty() || !fs::exists(root)) { fprintf(stderr, "Usage: wx_core --backup <dir> [--self <wxid>] "
     "[--stats | --export <name|wxid> [--out <file>] | --export-all <dir>] [--fmt txt|jsonl|md]\n"); return 1; }
   auto g0=db_guard(root,&snap); if(snap.empty()) return 1; unordered_map<str,str> ct, md5u;
-  fs::path mdbs[2]={snap/"message/message_1.db",snap/"message/message_0.db"}; unordered_map<i64,str> i2n[2];
+  vector<fs::path> mdbs; for (auto& f : fs::directory_iterator(snap/"message")) if (f.is_regular_file()) {
+    str fn = p2u8(f.path().filename()); if (fn.starts_with("message_") && fn.ends_with(".db")) mdbs.push_back(f.path()); }
+  ranges::sort(mdbs, greater{}); vector<unordered_map<i64,str>> i2n(mdbs.size());
   unordered_map<str,Chat> cmap; auto nm=[&](const str& u){ auto i=ct.find(u); return i==ct.end() ? u : i->second; };
   if (VP db = open_ro(snap/"contact/contact.db")) { q(db,"SELECT username,remark,nick_name FROM contact",[&](VP s){
     str u=trim(csv(s,0)),r=trim(csv(s,1)),n=trim(csv(s,2)); if(u.size())ct[u]=r.size()?r:(n.size()?n:u),md5u[md5(u)]=u;
-  }); s_cls(db); } for (int d : {0, 1}) if (VP db = open_ro(mdbs[d])) {
+  }); s_cls(db); } for (int d=0; d<(int)mdbs.size(); ++d) if (VP db = open_ro(mdbs[d])) {
     q(db,"SELECT rowid,user_name FROM Name2Id",[&](VP s){str u(csv(s,1));i2n[d][s_i64(s,0)]=u;md5u[md5(u)]=u;});
     q(db,"SELECT name,seq FROM sqlite_sequence WHERE name LIKE 'Msg_%'",[&](VP s){ str t(csv(s,0));
       auto i=md5u.find(t.substr(4)); if(i==md5u.end()) return; auto& u=i->second; bool g=u.ends_with("@chatroom");
@@ -125,7 +127,8 @@ int wmain(int ac, wchar_t** av) { SetConsoleOutputCP(CP_UTF8); auto t0 = chrono:
     for (auto& s : c.sh) jobs.push_back(&s); } ranges::sort(jobs, greater{}, [](Shard* s){ return s->hi-s->lo; });
   atomic<U> nxt{0}, mci{0}; atomic_flag glk{}; i64 G[16]{}; if (md==2) fs::create_directories(odir);
   auto par = [](U n, auto fn){ vector<jthread> ps; for(U w=0; w<min<U>(24,max<U>(1,n)); ++w) ps.emplace_back(fn); };
-  par(jobs.size(), [&]() { VP db[2]={open_ro(mdbs[0]),open_ro(mdbs[1])}, dc=z_new(); str zb; zb.reserve(65536);
+  par(jobs.size(), [&]() { vector<VP> db(mdbs.size()); for(U i=0;i<mdbs.size();++i) db[i]=open_ro(mdbs[i]);
+    VP dc=z_new(); str zb; zb.reserve(65536);
     for (U qi=nxt++; qi<jobs.size(); qi=nxt++) { auto& sh=*jobs[qi]; sh.m.reserve(512); auto& im=i2n[sh.di];
       str sql="SELECT server_id,local_type,real_sender_id,create_time,message_content,WCDB_CT_message_content"
         " FROM ["+sh.tbl+"] WHERE local_id BETWEEN "+to_string(sh.lo)+" AND "+to_string(sh.hi);
@@ -133,7 +136,7 @@ int wmain(int ac, wchar_t** av) { SetConsoleOutputCP(CP_UTF8); auto t0 = chrono:
         int rl=s_b(s,4); u64 k=srv?(u64)srv:((1ULL<<63)|((u64)ts*1315423911ULL^((u64)rs<<17)^(u64)lt^((u64)rl<<33)));
         auto raw=(!sh.grp&&(lt==3||lt==34||lt==43||lt==47)||!md&&lt==10000)?sv{}:decomp(dc,s_blb(s,4),rl,s_i64(s,5),zb);
         auto it=im.find(rs); decode(sh.m.emplace_back(k,ts),lt,raw,sh.grp,it!=im.end()?sv(it->second):"",ct,md); }); }
-    z_free(dc); s_cls(db[0]); s_cls(db[1]); });
+    z_free(dc); for(VP d:db) if(d) s_cls(d); });
   auto wchat=[&](Chat& c,fs::path p){ str b=fmt=="md"?"# "+sanitize(nm(c.u))+" ("+to_string(c.cm.size())+" 条)\n\n":"";
     auto je = [](sv s){ str o; for(BYTE x:s){if(x=='"'||x=='\\')o+='\\'; if(x>=32)o+=(char)x;} return o; };
     for (auto& m : c.cm) { str sn = m.self ? "我" : sanitize(nm(m.snd)), t8 = fmt_ts(m.ts);
