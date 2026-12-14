@@ -1,0 +1,20 @@
+# Build artifacts
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+.vs/
+
+# Private chat databases & exported records (never commit personal data)
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.txt
+!requirements*.txt
+out/
+exports/
+backup/
+data/
